@@ -5,16 +5,16 @@ Node.js/Express API for The CSIT Vault study assistant, powered by Gemini. Use N
 ## Run locally
 
 ```powershell
-npm install
+npm ci
 # Only if .env does not already exist:
 Copy-Item .env.example .env
 npm run check:gemini
 npm start
 ```
 
-Set GEMINI_API_KEY in the backend .env file before running the connection check. Keep the existing key if the check succeeds. The sample model is gemini-3.6-flash; GEMINI_MODEL can select another model supported by your project.
+Set GEMINI_API_KEY in the backend .env file before running the connection check. Keep the existing key if the check succeeds. The default is Gemini Helium (`gemini-helium`) with low thinking effort. The previous defaults `gemini-3.5-flash`, `gemini-3.6-flash` and `gemini-flash-latest` migrate to Helium. Other model IDs in `GEMINI_MODEL` are respected. Use a model that accepts GenerateContent. The request has a 40-second deadline and does not cycle through models.
 
-When the sibling ChatBot-Frontend folder is present, open http://localhost:5000 for the complete UI. If only the backend repository is deployed, / returns service information; host the frontend repository separately.
+When the sibling ChatBot-Frontend folder is present, open http://localhost:5500/?api=local to test the client against this local API. If only the backend repository is deployed, / returns service information; host the frontend repository separately.
 
 ## Fixing the leaked/revoked key message
 
@@ -40,7 +40,7 @@ Reference: [Google's blocked-key troubleshooting](https://ai.google.dev/gemini-a
 - Environment: GEMINI_API_KEY and optionally GEMINI_MODEL.
 - Let Render supply PORT.
 - Restart/redeploy after changing environment variables.
-- Deploy frontend changes separately; its default public API URL is https://the-csit-vault-chatbot.onrender.com.
+- Deploy frontend changes separately; its default public API URL is https://the-csit-vault-chatbot-iale.onrender.com.
 
 The backend has no compilation step. The previous recursive build script was removed.
 
@@ -56,6 +56,7 @@ Reports server liveness and locally known AI state. It makes no paid Gemini requ
   "message": "Server is running",
   "apiKeyConfigured": true,
   "aiStatus": "not_checked",
+  "model": "gemini-helium",
   "timestamp": "..."
 }
 ```
@@ -101,6 +102,6 @@ The test suite uses mocked Gemini responses and local HTTP requests, with no API
 
 ## Blogger
 
-The frontend includes an isolated floating widget (embed.js), compact iframe layout (?embed=1), and step-by-step installation instructions in the frontend README. Deploy the frontend over HTTPS before adding it to Blogger.
+The client repository contains an inline Blogger widget in index.html. Install it once through the theme XML or an HTML/JavaScript gadget. Check the deployed /health endpoint for the model ID and send a real test question to verify the provider connection.
 
 Created for The CSIT Vault by Nishan Dhakal.
