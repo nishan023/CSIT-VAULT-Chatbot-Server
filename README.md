@@ -12,7 +12,7 @@ npm run check:gemini
 npm start
 ```
 
-Set GEMINI_API_KEY in the backend .env file before running the connection check. Keep the existing key if the check succeeds. The default is Gemini Helium (`gemini-helium`) with low thinking effort. The previous defaults `gemini-3.5-flash`, `gemini-3.6-flash` and `gemini-flash-latest` migrate to Helium. Other model IDs in `GEMINI_MODEL` are respected. Use a model that accepts GenerateContent. The request has a 40-second deadline and does not cycle through models.
+Set GEMINI_API_KEY in the backend .env file before running the connection check. Keep the existing key if the check succeeds. The default is Gemini Helium (`gemini-helium`) with low thinking effort. The previous defaults `gemini-3.5-flash`, `gemini-3.6-flash` and `gemini-flash-latest` migrate to Helium. Other model IDs in `GEMINI_MODEL` are respected. Use a model that accepts GenerateContent. A question has a 40-second total deadline. If Helium is temporarily unavailable or takes longer than 18 seconds, the server tries Gemini 3.5 Flash-Lite once within the remaining time. A successful fallback sends new questions directly to Flash-Lite for 60 seconds before trying Helium again. Custom model IDs do not use this fallback.
 
 When the sibling ChatBot-Frontend folder is present, open http://localhost:5500/?api=local to test the client against this local API. If only the backend repository is deployed, / returns service information; host the frontend repository separately.
 
@@ -57,9 +57,12 @@ Reports server liveness and locally known AI state. It makes no paid Gemini requ
   "apiKeyConfigured": true,
   "aiStatus": "not_checked",
   "model": "gemini-helium",
+  "fallbackModel": "gemini-3.5-flash-lite",
   "timestamp": "..."
 }
 ```
+
+The model field identifies the primary model. After a successful answer, lastResponseModel shows which model served the most recent reply in this process.
 
 aiStatus is not_configured, not_checked, ready, degraded or unavailable. A configured key is not proof that it works; ready means a prior Gemini request succeeded in this process.
 
@@ -89,7 +92,7 @@ Failures return { "success": false, "code": "...", "error": "visitor-safe messag
 | 503 | Missing/rejected key, unavailable model or provider |
 | 504 | Gemini request timed out |
 
-Rejected credentials are remembered in this server process so repeated questions do not repeatedly call Google with the same bad key. Restart after fixing credentials or permission settings. There are no automatic retries or surprise model substitutions. Transient failures can be retried explicitly; they do not block future requests.
+Rejected credentials are remembered in this server process so repeated questions do not repeatedly call Google with the same bad key. Restart after fixing credentials or permission settings. Credential errors, quota limits, invalid requests and blocked or empty answers never trigger the fallback. If both models fail, the user can retry manually.
 
 ## Checks
 
@@ -98,7 +101,7 @@ npm test
 npm run check:gemini
 ```
 
-The test suite uses mocked Gemini responses and local HTTP requests, with no API usage. The connection check makes one small real Gemini request and prints a safe result without the credential.
+The test suite uses mocked Gemini responses and local HTTP requests, with no API usage. The connection check sends one short question, uses the same fallback policy and prints the model that answered. It never prints the credential.
 
 ## Blogger
 
