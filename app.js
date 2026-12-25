@@ -1,4 +1,4 @@
-require("./config");
+const { getGeminiConfig } = require("./config");
 const express = require("express");
 const path = require("node:path");
 const cors = require("cors");
@@ -19,15 +19,16 @@ app.use("/api/chatbot", chatbotRoutes);
 
 // Health check endpoint
 app.get("/health", (req, res) => {
-  res.json({
+  res.set("Cache-Control", "no-store").json({
     status: "OK",
     message: "Server is running",
     ...getStatus(),
+    model: getGeminiConfig().model,
     timestamp: new Date().toISOString(),
   });
 });
 
-const PORT = process.env.PORT;
+const PORT = process.env.PORT || 5500;
 
 // Only the frontend directory is public; never expose the server or .env.
 app.use(express.static(path.join(__dirname, "../ChatBot-Frontend"), { dotfiles: "deny" }));

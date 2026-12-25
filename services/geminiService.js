@@ -1,5 +1,4 @@
-const { GoogleGenAI } = require('@google/genai');
-const { createHash } = require('node:crypto');
+const axios = require('axios');
 const { getGeminiConfig } = require('../config');
 const { logger } = require('../utils/logger');
 
@@ -20,108 +19,104 @@ function configured(key) {
 }
 
 function classifyError(error) {
-  const status = error.status || error.response?.status;
-  const message = String(error.message || error.response?.data?.error?.message || '');
-
-  if (/leaked|revoked/i.test(message)) {
-    return new ChatServiceError('API_KEY_REVOKED', 503, 'The study assistant is temporarily unavailable. The site owner needs to update its AI connection.');
-  }
-  if (status === 401 || status === 403 || /API.?key|API_KEY_INVALID/i.test(message)) {
-    return new ChatServiceError('API_KEY_INVALID', 503, 'The study assistant is temporarily unavailable. The site owner needs to check its AI connection.');
-  }
+  if (error instanceof ChatServiceError) return error;
+  const status = error.response?.status;
+  const detail = error.response?.data?.error;
+  const message = detail?.message || '';
+  const reason = Array.isArray(detail?.details) ? detail.details.find(item => item?.reason)?.reason : '';
   if (status === 429) {
-    return new ChatServiceError('RATE_LIMITED', 429, 'The assistant has reached its usage limit. Please try again later.', true);
+    return new ChatServiceError('RATE_LIMITED', 429, 'Usage limit reached. Please try again later.', true);
   }
-  if (status === 404 || /not found|no longer available/i.test(message)) {
-    return new ChatServiceError('MODEL_UNAVAILABLE', 503, 'The study assistant needs a model configuration update. Please try again later.');
+  if (/leaked|revoked/i.test(message)) {
+    return new ChatServiceError('API_KEY_REVOKED', 503, 'The site owner needs to update the AI connection.');
   }
-  if (error.code === 'ECONNABORTED' || error.code === 'ETIMEDOUT') {
+  if (status === 401 || status === 403 || /^API_KEY_/.test(reason) || /API.?key/i.test(message)) {
+    return new ChatServiceError('API_KEY_INVALID', 503, 'The site owner needs to check the AI connection.');
+  }
+  if (status === 404 || /model.*(not found|no longer available|not supported)/i.test(message)) {
+    return new ChatServiceError('MODEL_UNAVAILABLE', 503, 'The assistant needs a model configuration update.');
+  }
+  if ([408, 504].includes(status) || ['ECONNABORTED', 'ETIMEDOUT', 'ERR_CANCELED'].includes(error.code)) {
     return new ChatServiceError('AI_TIMEOUT', 504, 'The assistant took too long to respond. Please try again.', true);
   }
-  if (status === 503 || /high demand|unavailable/i.test(message)) {
-    return new ChatServiceError('AI_BUSY', 503, 'The AI model is experiencing high demand. Please try again in a moment.', true);
+  if (!status || status >= 500) {
+    return new ChatServiceError('AI_UNAVAILABLE', 503, 'The AI service is unavailable. Please try again shortly.', true);
   }
-  return new ChatServiceError('AI_REQUEST_FAILED', 502, 'The assistant could not process this question. Please rephrase it and try again.');
+  return new ChatServiceError('AI_REQUEST_FAILED', 502, 'The assistant could not process this question. Please rephrase it.');
 }
 
-function createGeminiService({ getConfig = getGeminiConfig, log = logger } = {}) {
-  let fingerprint;
-  let blockedError;
-  let state = 'not_checked';
-  let aiClient = null;
+function visibleAnswer(data) {
+  const candidate = data?.candidates?.[0];
+  if (data?.promptFeedback?.blockReason ||
+      ['SAFETY', 'RECITATION', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'SPII', 'IMAGE_SAFETY'].includes(candidate?.finishReason)) {
+    throw new ChatServiceError('RESPONSE_BLOCKED', 422, 'Please rephrase your question.');
+  }
+  const parts = candidate?.content?.parts;
+  const reply = Array.isArray(parts) ? parts
+    .filter(part => !part?.thought && typeof part?.text === 'string')
+    .map(part => part.text).join('\n').trim() : '';
+  if (!reply) {
+    throw new ChatServiceError('EMPTY_RESPONSE', 502, 'No answer came back. Please try again.', true);
+  }
+  return reply;
+}
 
+function createGeminiService({ getConfig = getGeminiConfig, client = axios, log = logger } = {}) {
+  let active;
   function readConfig() {
-    const config = getConfig();
-    const nextFingerprint = createHash('sha256').update(`${config.apiKey}:${config.model}`).digest('hex');
-    if (nextFingerprint !== fingerprint) {
-      fingerprint = nextFingerprint;
-      blockedError = null;
-      state = 'not_checked';
-      aiClient = configured(config.apiKey) ? new GoogleGenAI({ apiKey: config.apiKey }) : null;
+    const { apiKey, model } = getConfig();
+    // Each in-flight request keeps its own state if credentials change during a response.
+    if (!active || active.apiKey !== apiKey || active.model !== model) {
+      active = { apiKey, model, status: 'not_checked', blocked: null };
     }
-    return config;
+    return active;
   }
 
   function getStatus() {
-    const { apiKey } = readConfig();
-    return { apiKeyConfigured: configured(apiKey), aiStatus: configured(apiKey) ? state : 'not_configured' };
+    const { apiKey, status } = readConfig();
+    const apiKeyConfigured = configured(apiKey);
+    return { apiKeyConfigured, aiStatus: apiKeyConfigured ? status : 'not_configured' };
   }
 
   async function getGeminiResponse(prompt, history = []) {
-    const { apiKey, model } = readConfig();
+    const config = readConfig();
+    const { apiKey, model } = config;
     if (!configured(apiKey)) {
-      throw new ChatServiceError('API_KEY_MISSING', 503, 'The study assistant is being set up. Please check back soon.');
+      throw new ChatServiceError('API_KEY_MISSING', 503, 'The assistant is being set up. Please check back soon.');
     }
-    if (blockedError) throw blockedError;
-    if (!aiClient) {
-      aiClient = new GoogleGenAI({ apiKey });
-    }
-
-    const contents = history.slice(-10).map(({ role, text }) => ({
-      role: role === 'assistant' ? 'model' : 'user',
-      parts: [{ text }]
-    }));
+    if (config.blocked) throw config.blocked;
+    const contents = history.slice(-10).map(({ role, text }) => ({ role, parts: [{ text }] }));
     contents.push({ role: 'user', parts: [{ text: prompt }] });
+    const generationConfig = { maxOutputTokens: 4096 };
+    if (model === 'gemini-helium') generationConfig.thinkingConfig = { thinkingLevel: 'LOW' };
 
-    const modelsToTry = [model, 'gemini-3.5-flash', 'gemini-3.6-flash', 'gemini-flash-latest'].filter((m, i, arr) => m && arr.indexOf(m) === i);
-
-    let lastError = null;
-    for (const currentModel of modelsToTry) {
-      try {
-        const response = await aiClient.models.generateContent({
-          model: currentModel,
-          contents,
-          config: {
-            systemInstruction: SYSTEM_INSTRUCTION,
-            maxOutputTokens: 4096,
-          }
-        });
-
-        const reply = response.text ? response.text.trim() : '';
-        if (!reply) {
-          throw new ChatServiceError('EMPTY_RESPONSE', 502, 'No answer came back. Please try rephrasing your question.', true);
-        }
-
-        state = 'ready';
-        return reply;
-      } catch (error) {
-        lastError = error;
-        const safeError = error instanceof ChatServiceError ? error : classifyError(error);
-        if (['API_KEY_REVOKED', 'API_KEY_INVALID'].includes(safeError.code)) {
-          blockedError = safeError;
-          state = 'unavailable';
-          log.error(`${safeError.code}: Check GEMINI_API_KEY in server environment.`);
-          throw safeError;
-        }
-        // If it's a 404/503 for a specific model, try the next fallback model in the list
-        log.warn(`Model ${currentModel} failed (${safeError.code}). Trying fallback if available...`);
+    try {
+      const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent';
+      const { data } = await client.post(url, {
+        contents,
+        systemInstruction: { parts: [{ text: SYSTEM_INSTRUCTION }] },
+        generationConfig,
+      }, {
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+        maxRedirects: 0,
+        timeout: 40000,
+        signal: AbortSignal.timeout(40000),
+      });
+      const reply = visibleAnswer(data);
+      config.status = 'ready';
+      return reply;
+    } catch (error) {
+      const safe = classifyError(error);
+      if (['API_KEY_REVOKED', 'API_KEY_INVALID'].includes(safe.code)) {
+        config.blocked = safe;
+        config.status = 'unavailable';
+        log.error(safe.code + ': Check the server credential.');
+      } else {
+        if (safe.code !== 'RESPONSE_BLOCKED') config.status = 'degraded';
+        log.warn('Gemini request failed: ' + safe.code);
       }
+      throw safe;
     }
-
-    const safeError = classifyError(lastError);
-    state = safeError.code === 'MODEL_UNAVAILABLE' ? 'unavailable' : 'degraded';
-    log.warn(`All Gemini models failed: ${safeError.code}`);
-    throw safeError;
   }
 
   return { getGeminiResponse, getStatus };
