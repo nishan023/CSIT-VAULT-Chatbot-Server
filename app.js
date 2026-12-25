@@ -6,6 +6,7 @@ const chatbotRoutes = require("./routes/chatbotRoutes");
 const { logger, requestLogger } = require("./utils/logger");
 
 const { getStatus } = require("./services/geminiService");
+const { getIndexStatus } = require("./services/siteIndexService");
 const app = express();
 app.disable("x-powered-by");
 
@@ -23,6 +24,7 @@ app.get("/health", (req, res) => {
     status: "OK",
     message: "Server is running",
     ...getStatus(),
+    siteIndex: getIndexStatus(),
     model: getGeminiConfig().model,
     timestamp: new Date().toISOString(),
   });

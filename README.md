@@ -78,7 +78,7 @@ aiStatus is not_configured, not_checked, ready, degraded or unavailable. A confi
 }
 ```
 
-prompt must contain 1–4,000 characters. Optional history contains at most 10 alternating user/model messages (five completed exchanges), each at most 30,000 characters. Success returns { "success": true, "reply": "..." }.
+prompt must contain 1–4,000 characters. Optional history contains at most 10 alternating user/model messages (five completed exchanges), each at most 30,000 characters. Success returns `{ "success": true, "reply": "...", "answerSource": "site_and_ai" | "ai_general", "siteSearch": { "status": "matched" | "no_match" | "skipped" | "unavailable", "coverage": "public_posts_and_pages", "results": [...] } }`. Site search indexes The CSIT Vault's public Blogger posts and pages (`feeds/posts/default` and `feeds/pages/default`, with sitemap XML fallback) with bounded caching (15-minute fresh TTL, 6-hour stale window, 60-second failure cooldown). It does not crawl private pages or external PDF/Drive documents.
 
 Failures return { "success": false, "code": "...", "error": "visitor-safe message", "retryable": false }:
 
