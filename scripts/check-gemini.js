@@ -1,6 +1,6 @@
-const { getGeminiResponse } = require('../services/geminiService');
+const { getGeminiResponse, getStatus } = require('../services/geminiService');
 getGeminiResponse('Reply with just: Connection successful.').then(() => {
-  console.log('Gemini connection successful. The configured key and model work.');
+  console.log('Gemini connection successful. Answered by ' + getStatus().lastResponseModel + '.');
 }).catch(error => {
   console.error(`Gemini check failed: ${error.code || 'UNKNOWN_ERROR'}`);
   if (/API_KEY/.test(error.code || '')) {

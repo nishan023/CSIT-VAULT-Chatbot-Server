@@ -6,12 +6,12 @@ const ok = { data: { candidates: [{ content: { parts: [{ text: 'First' }, { text
 function upstream(status, message, details) {
   return { response: { status, data: { error: { message, details } } } };
 }
-function setup(handler, initial = {}) {
+function setup(handler, initial = {}, now) {
   const config = { apiKey: 'test-credential', model: 'gemini-3.6-flash', ...initial };
   const calls = [];
   const logs = [];
   const service = createGeminiService({
-    getConfig: () => config,
+    getConfig: () => config, now,
     client: { post: async (...args) => { calls.push(args); return handler(...args); } },
     log: { error: value => logs.push(value), warn: value => logs.push(value) }
   });
@@ -124,4 +124,76 @@ test('obsolete defaults upgrade to Helium and custom model IDs are preserved', (
     if (old === undefined) delete process.env.GEMINI_MODEL;
     else process.env.GEMINI_MODEL = old;
   }
+});
+
+const helium = { model: 'gemini-helium' };
+
+test('a temporary Helium outage uses Flash-Lite, then recovers after a short cooldown', async () => {
+  let time = 1000;
+  const s = setup(() => {
+    if (s.calls.length === 1) {
+      time += 15000;
+      throw upstream(503, 'Temporary high demand');
+    }
+    return ok;
+  }, helium, () => time);
+  const history = [{ role: 'user', text: 'First' }, { role: 'model', text: 'Response' }];
+  assert.equal(await s.getGeminiResponse('More', history), 'First\nSecond');
+  assert.equal(s.calls.length, 2);
+  const [primary, backup] = s.calls;
+  assert.equal(primary[2].timeout, 18000);
+  assert.equal(backup[2].timeout, 25000);
+  assert.match(backup[0], /gemini-3\.5-flash-lite:generateContent$/);
+  assert.deepEqual(primary[1].contents, backup[1].contents);
+  assert.equal(backup[1].generationConfig.thinkingConfig, undefined);
+  assert.equal(s.getStatus().lastResponseModel, 'gemini-3.5-flash-lite');
+  assert.equal(s.getStatus().aiStatus, 'ready');
+  await s.getGeminiResponse('Again');
+  assert.equal(s.calls[2][0], backup[0]);
+  time += 60001;
+  await s.getGeminiResponse('Recovered');
+  assert.equal(s.calls[3][0], primary[0]);
+  assert.equal(s.getStatus().lastResponseModel, 'gemini-helium');
+});
+
+test('Helium timeout uses the remaining budget only once, even if Flash-Lite fails', async () => {
+  let time = 1000;
+  const s = setup(() => {
+    if (s.calls.length === 1) { time += 18000; throw { code: 'ERR_CANCELED' }; }
+    throw upstream(503, 'busy');
+  }, helium, () => time);
+  await assert.rejects(s.getGeminiResponse('test'), {code:'AI_UNAVAILABLE'});
+  assert.equal(s.calls.length, 2);
+  assert.equal(s.calls[1][2].timeout, 22000);
+  assert.equal(s.getStatus().aiStatus, 'degraded');
+  assert.equal(s.getStatus().lastResponseModel, undefined);
+});
+
+test('no second call after credential, rate limit, client, blocked or empty responses', async () => {
+  for (const status of [401,403,429,400,404,'blocked','empty']) {
+    const s = setup(() => {
+      if (status === 'blocked') return {data:{promptFeedback:{blockReason:'SAFETY'}}};
+      if (status === 'empty') return {data:{}};
+      throw upstream(status, 'request rejected');
+    }, helium);
+    await assert.rejects(s.getGeminiResponse('Hello'));
+    assert.equal(s.calls.length, 1);
+  }
+});
+
+test('an exhausted deadline prevents failover and changing the key clears cooldown', async () => {
+  let time = 1;
+  const s = setup(() => {
+    if (s.calls.length === 1) { time += 40500; throw upstream(503, 'unavailable'); }
+    if (s.calls.length === 2) throw upstream(503, 'unavailable');
+    return ok;
+  }, helium, () => time);
+  await assert.rejects(s.getGeminiResponse('late'), {code:'AI_UNAVAILABLE'});
+  assert.equal(s.calls.length,1);
+  await s.getGeminiResponse('next');
+  assert.equal(s.getStatus().lastResponseModel,'gemini-3.5-flash-lite');
+  s.config.apiKey = 'test-replacement';
+  assert.equal(s.getStatus().lastResponseModel,undefined);
+  await s.getGeminiResponse('new key');
+  assert.equal(s.getStatus().lastResponseModel, 'gemini-helium');
 });

@@ -61,21 +61,30 @@ function visibleAnswer(data) {
   return reply;
 }
 
-function createGeminiService({ getConfig = getGeminiConfig, client = axios, log = logger } = {}) {
+const FLASH_LITE = 'gemini-3.5-flash-lite';
+const REQUEST_BUDGET_MS = 40000;
+const PRIMARY_LIMIT_MS = 18000;
+const COOLDOWN_MS = 60000;
+
+function createGeminiService({ getConfig = getGeminiConfig, client = axios, log = logger, now = Date.now } = {}) {
   let active;
   function readConfig() {
     const { apiKey, model } = getConfig();
     // Each in-flight request keeps its own state if credentials change during a response.
     if (!active || active.apiKey !== apiKey || active.model !== model) {
-      active = { apiKey, model, status: 'not_checked', blocked: null };
+      active = { apiKey, model, status: 'not_checked', blocked: null, pauseUntil: 0, lastResponseModel: null };
     }
     return active;
   }
 
   function getStatus() {
-    const { apiKey, status } = readConfig();
+    const { apiKey, status, model, lastResponseModel } = readConfig();
     const apiKeyConfigured = configured(apiKey);
-    return { apiKeyConfigured, aiStatus: apiKeyConfigured ? status : 'not_configured' };
+    return {
+      apiKeyConfigured, aiStatus: apiKeyConfigured ? status : 'not_configured',
+      ...(model === 'gemini-helium' ? { fallbackModel: FLASH_LITE } : {}),
+      ...(lastResponseModel ? { lastResponseModel } : {}),
+    };
   }
 
   async function getGeminiResponse(prompt, history = []) {
@@ -87,11 +96,12 @@ function createGeminiService({ getConfig = getGeminiConfig, client = axios, log 
     if (config.blocked) throw config.blocked;
     const contents = history.slice(-10).map(({ role, text }) => ({ role, parts: [{ text }] }));
     contents.push({ role: 'user', parts: [{ text: prompt }] });
-    const generationConfig = { maxOutputTokens: 4096 };
-    if (model === 'gemini-helium') generationConfig.thinkingConfig = { thinkingLevel: 'LOW' };
-
-    try {
-      const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent';
+    // At most two serial calls share one deadline. Only Helium uses the standby model.
+    const deadline = now() + REQUEST_BUDGET_MS;
+    async function request(target, timeout) {
+      const generationConfig = { maxOutputTokens: 4096 };
+      if (target === 'gemini-helium') generationConfig.thinkingConfig = { thinkingLevel: 'LOW' };
+      const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(target) + ':generateContent';
       const { data } = await client.post(url, {
         contents,
         systemInstruction: { parts: [{ text: SYSTEM_INSTRUCTION }] },
@@ -99,12 +109,34 @@ function createGeminiService({ getConfig = getGeminiConfig, client = axios, log 
       }, {
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
         maxRedirects: 0,
-        timeout: 40000,
-        signal: AbortSignal.timeout(40000),
+        timeout,
+        signal: AbortSignal.timeout(timeout),
       });
       const reply = visibleAnswer(data);
+      config.lastResponseModel = target;
       config.status = 'ready';
       return reply;
+    }
+
+    try {
+      if (model !== 'gemini-helium') return await request(model, REQUEST_BUDGET_MS);
+      if (now() < config.pauseUntil) return await request(FLASH_LITE, REQUEST_BUDGET_MS);
+      try {
+        const reply = await request(model, PRIMARY_LIMIT_MS);
+        config.pauseUntil = 0;
+        return reply;
+      } catch (error) {
+        const safe = classifyError(error);
+        const remaining = deadline - now();
+        if (!['AI_UNAVAILABLE', 'AI_TIMEOUT'].includes(safe.code) || remaining < 1000 || config.blocked) {
+          throw safe;
+        }
+        log.warn('Helium request failed: ' + safe.code + '. Trying Flash-Lite once.');
+        const reply = await request(FLASH_LITE, Math.min(remaining, REQUEST_BUDGET_MS));
+        // Pause Helium only after the alternative has actually answered.
+        config.pauseUntil = now() + COOLDOWN_MS;
+        return reply;
+      }
     } catch (error) {
       const safe = classifyError(error);
       if (['API_KEY_REVOKED', 'API_KEY_INVALID'].includes(safe.code)) {
